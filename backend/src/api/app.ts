@@ -22,7 +22,7 @@ import {
   RegisterRequest,
   UpdateSettingsRequest,
 } from "@art-sky/api";
-import type { OAuthClient } from "@atproto/oauth-client";
+import type { OAuthClient, OAuthSession } from "@atproto/oauth-client";
 import { type Context, Hono } from "hono";
 import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import type { z } from "zod";
@@ -46,11 +46,14 @@ function isBlueskyAvatarUrl(value: string): boolean {
 }
 const MAX_AGE = 60 * 60 * 24 * 30; // 30 日
 
+export type OAuthDep = Pick<OAuthClient, "authorize" | "callback" | "revoke" | "clientMetadata" | "jwks">;
+
 export interface AppDeps {
   users: UserRepository;
   jobs: JobRepository;
   gallery: GalleryIndex;
-  oauth: Pick<OAuthClient, "authorize" | "callback" | "revoke" | "clientMetadata" | "jwks">;
+  /** OAuth クライアント本体、または使うときだけ作る遅延ローダー。 */
+  oauth: OAuthDep | (() => Promise<OAuthDep>);
   /** 裏側の OAuth セッションがまだ使えるかを調べる。省略時は Cookie のみで確認する。 */
   hasOAuthSession?(did: string): Promise<boolean>;
   /** ログイン直後に、公開プロフィールからハンドル名などを調べる。 */
@@ -58,7 +61,7 @@ export interface AppDeps {
   /** 作品のレコードキーにする TID を発行する。 */
   newTid(): string;
   /** ログインした直後に呼ぶ。その人の作品を PDS から読み直して索引に入れる、などに使う。失敗しても無視する。 */
-  onLogin?(did: string): Promise<void>;
+  onLogin?(did: string, session: OAuthSession): void | Promise<void>;
   /** 生成ジョブを作った・やり直すときに呼ぶ（登録、再試行）。次の定期実行を待たずに処理するのに使う。 */
   onJobQueued?(): void;
   /** アバター画像を取りに行く（テストで差し替える）。省略すると fetch。 */
@@ -164,8 +167,10 @@ export function createApp(deps: AppDeps) {
 
   // ------------------------------------------------------------ OAuth（画面遷移）
 
-  app.get("/client-metadata.json", (c) => c.json(deps.oauth.clientMetadata));
-  app.get("/jwks.json", (c) => c.json(deps.oauth.jwks));
+  const getOAuth = typeof deps.oauth === "function" ? deps.oauth : async () => deps.oauth as OAuthDep;
+
+  app.get("/client-metadata.json", async (c) => c.json((await getOAuth()).clientMetadata));
+  app.get("/jwks.json", async (c) => c.json((await getOAuth()).jwks));
 
   app.get("/oauth/login", async (c) => {
     const query = LoginQuery.safeParse(c.req.query());
@@ -173,7 +178,7 @@ export function createApp(deps: AppDeps) {
     const handle = query.data.handle.trim().replace(/^@/, "");
     try {
       // 戻り先は OAuth の state に入れて持ち回る（認可サーバーを経由しても失われない）。
-      const url = await deps.oauth.authorize(handle, { scope: SCOPE, state: query.data.returnTo });
+      const url = await (await getOAuth()).authorize(handle, { scope: SCOPE, state: query.data.returnTo });
       return c.redirect(url.toString());
     } catch (err) {
       console.error("[oauth] authorize:", err);
@@ -184,10 +189,10 @@ export function createApp(deps: AppDeps) {
   app.get("/oauth/callback", async (c) => {
     const params = new URL(c.req.url).searchParams;
     try {
-      const { session, state } = await deps.oauth.callback(params);
+      const { session, state } = await (await getOAuth()).callback(params);
       await deps.users.touch(session.did, await deps.resolveProfile(session.did));
       await setSessionCookie(c, session.did);
-      await deps.onLogin?.(session.did).catch((err) => console.error("[oauth] onLogin:", err));
+      await Promise.resolve(deps.onLogin?.(session.did, session)).catch((err) => console.error("[oauth] onLogin:", err));
       // サイト内のパスだけを戻り先として受け付ける（外部サイトへ飛ばされないようにする）。
       const returnTo = state && /^\/(?!\/)/.test(state) ? state : "/";
       return c.redirect(`${frontend}${returnTo}`);
@@ -200,7 +205,7 @@ export function createApp(deps: AppDeps) {
 
   app.post("/oauth/logout", async (c) => {
     const did = await getSignedCookie(c, deps.cookieSecret, COOKIE);
-    if (did) await deps.oauth.revoke(did).catch(() => {}); // 失効済みなら無視
+    if (did) await (await getOAuth()).revoke(did).catch(() => {}); // 失効済みなら無視
     deleteCookie(c, COOKIE, { path: "/" });
     return c.body(null, 204);
   });

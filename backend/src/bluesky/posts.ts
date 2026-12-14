@@ -5,11 +5,11 @@
  * どちらも公開情報なので、ログインせずに公開 AppView から取れる（docs/tech-stack.md）。
  *   new AtpAgent({ service: "https://public.api.bsky.app" })
  */
-import type { Agent } from "@atproto/api";
 import type { FeaturePost } from "../features/stats.ts";
 import type { ProfileStats } from "../generation/types.ts";
+import type { PublicAgent } from "./xrpc.ts";
 
-type ReadAgent = Pick<Agent, "getProfile" | "getAuthorFeed">;
+type ReadAgent = PublicAgent;
 
 /** Plan.md 5.1：初回は直近 100 件 */
 export const GENESIS_POST_LIMIT = 100;

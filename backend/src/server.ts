@@ -7,12 +7,12 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AtpAgent } from "@atproto/api";
 import { TID } from "@atproto/common-web";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createApp } from "./api/app.ts";
 import { createOAuthClient, hasUsableOAuthSession, restoreUserAgent } from "./auth/oauth.ts";
+import { createPublicAgent, createUserAgent } from "./bluesky/xrpc.ts";
 import { cursorStore, openDatabase } from "./db/database.ts";
 import { createGalleryIndex } from "./gallery/index.ts";
 import { syncArtworksFromPds } from "./gallery/sync.ts";
@@ -74,7 +74,7 @@ const users = createUserRepository(db);
 const jobs = createJobRepository(db);
 const gallery = createGalleryIndex(db);
 const oauth = await createOAuthClient({ db, publicUrl: PUBLIC_URL, port: PORT, privateKey: OAUTH_PRIVATE_KEY });
-const publicAgent = new AtpAgent({ service: "https://public.api.bsky.app" });
+const publicAgent = createPublicAgent();
 
 const getUserAgent = (did: string) => restoreUserAgent(oauth, db, did);
 
@@ -90,8 +90,8 @@ const app = createApp({
   },
   newTid: () => TID.nextStr(),
   // ログインのたびに、その人の作品を PDS から読み直して索引をそろえる（索引は PDS から作り直せる）。
-  async onLogin(did) {
-    const count = await syncArtworksFromPds(await getUserAgent(did), did, gallery);
+  async onLogin(did, session) {
+    const count = await syncArtworksFromPds(createUserAgent(session), did, gallery);
     if (count > 0) console.log(`[gallery] ${did} の作品 ${count} 件を PDS から読み直しました`);
   },
   onJobQueued: () => cron.kick(),

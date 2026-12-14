@@ -10,9 +10,9 @@
  *   - 鍵・乱数・ハッシュ：WebCrypto（jose）
  * state と session は DB に保存する（db/oauthStores.ts）。保存形式は以前の NodeOAuthClient と同じ。
  */
-import { Agent } from "@atproto/api";
 import { JoseKey } from "@atproto/jwk-jose";
 import { isExpectedSessionError, OAuthClient, OAuthResponseError } from "@atproto/oauth-client";
+import { createUserAgent, type UserAgent } from "../bluesky/xrpc.ts";
 import type { Sql } from "../db/sql.ts";
 import { createOAuthStores } from "../db/oauthStores.ts";
 import { ARTWORK_COLLECTION } from "../generation/record.ts";
@@ -158,14 +158,19 @@ export function isSessionExpiredError(err: unknown): boolean {
   return false;
 }
 
+/** 現在の設定で使われる OAuth クライアント認証方式。OAuthClient を組み立てずに判定できる。 */
+export function expectedOAuthAuthMethod(publicUrl?: string, privateKey?: string): "private_key_jwt" | "none" {
+  return publicUrl && privateKey?.trim() ? "private_key_jwt" : "none";
+}
+
 /**
  * 保存済みの OAuth セッションから本人の PDS 用 Agent を復元する。
  * - 失効や認証方式の不一致：古いセッションを消して SessionExpiredError（再ログインが必要）を投げる
  * - 通信エラーなど一時的な失敗：セッションは残したまま upstream_error（再試行で回復しうる）を投げる
  */
-export async function restoreUserAgent(oauth: Pick<OAuthClient, "restore">, db: Sql, did: string): Promise<Agent> {
+export async function restoreUserAgent(oauth: Pick<OAuthClient, "restore">, db: Sql, did: string): Promise<UserAgent> {
   try {
-    return new Agent(await oauth.restore(did));
+    return createUserAgent(await oauth.restore(did));
   } catch (err) {
     if (isSessionExpiredError(err)) {
       await db.run("DELETE FROM oauth_sessions WHERE key = ?", did).catch(() => {});
@@ -180,11 +185,13 @@ export async function createOAuthClient({
   publicUrl,
   port,
   privateKey,
+  keyset: providedKeyset,
 }: {
   db: Sql;
   publicUrl?: string;
   port: number;
   privateKey?: string;
+  keyset?: JoseKey[];
 }): Promise<OAuthClient> {
   const isLoopback = !publicUrl;
   const base = isLoopback ? `http://127.0.0.1:${port}` : publicUrl.replace(/\/$/, "");
@@ -196,8 +203,8 @@ export async function createOAuthClient({
 
   // ローカルのループバッククライアントは仕様上パブリッククライアント（none）のみ。
   // 公開 URL と秘密鍵の両方があるときにコンフィデンシャルクライアント（private_key_jwt）にする。
-  const keyset = !isLoopback ? await parseOAuthKeyset(privateKey) : undefined;
-  const confidential = keyset !== undefined;
+  const keyset = !isLoopback ? (providedKeyset ?? (await parseOAuthKeyset(privateKey))) : undefined;
+  const confidential = keyset !== undefined && keyset.length > 0;
 
   return new OAuthClient({
     clientMetadata: {

@@ -100,10 +100,37 @@ export function createGalleryIndex(db: Sql) {
     },
     /** その人の索引を、PDS から読んだ一覧のうち最新の作品 1 件だけにする。入れた件数（0 か 1）を返す。 */
     async replaceAll(did: string, records: ReadonlyArray<{ rkey: string; cid: string; record: unknown }>): Promise<number> {
-      const valid = records.filter((r) => ArtworkRecord.safeParse(r.record).success);
-      const newest = valid.reduce<(typeof valid)[number] | undefined>((a, r) => (!a || r.rkey > a.rkey ? r : a), undefined);
+      const sorted = [...records].sort((a, b) => (a.rkey < b.rkey ? 1 : a.rkey > b.rkey ? -1 : 0));
+      let newest: { rkey: string; cid: string; record: unknown; createdAt: string } | undefined;
+      for (const r of sorted) {
+        const parsed = ArtworkRecord.safeParse(r.record);
+        if (parsed.success) {
+          newest = { ...r, createdAt: parsed.data.createdAt };
+          break;
+        }
+      }
+      if (!newest) {
+        await db.run("DELETE FROM artworks WHERE did = ?", did);
+        return 0;
+      }
+      const targetUri = artworkUri(did, newest.rkey);
+      const existing = await db.all<{ uri: string; cid: string }>("SELECT uri, cid FROM artworks WHERE did = ?", did);
+      if (existing.length === 1 && existing[0]?.uri === targetUri && existing[0]?.cid === newest.cid) {
+        return 1;
+      }
       await db.run("DELETE FROM artworks WHERE did = ?", did);
-      return newest && (await this.upsert({ did, ...newest })) ? 1 : 0;
+      await db.run(
+        `INSERT INTO artworks (uri, did, rkey, cid, record, created_at, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (uri) DO UPDATE SET cid = excluded.cid, record = excluded.record, created_at = excluded.created_at`,
+        targetUri,
+        did,
+        newest.rkey,
+        newest.cid,
+        JSON.stringify(newest.record),
+        newest.createdAt,
+        nowIso(),
+      );
+      return 1;
     },
     get(uri: string): Promise<IndexedArtwork | undefined> {
       return one("SELECT * FROM artworks WHERE uri = ?", uri);

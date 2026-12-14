@@ -20,10 +20,18 @@ globalThis.Request = class extends NativeRequest {
   }
 } as typeof Request;
 
-import { AtpAgent } from "@atproto/api";
 import { TID } from "@atproto/common-web";
+import type { JoseKey } from "@atproto/jwk-jose";
+import type { OAuthClient } from "@atproto/oauth-client";
 import { createApp } from "./api/app.ts";
-import { createOAuthClient, hasUsableOAuthSession, restoreUserAgent } from "./auth/oauth.ts";
+import {
+  createOAuthClient,
+  expectedOAuthAuthMethod,
+  hasUsableOAuthSession,
+  parseOAuthKeyset,
+  restoreUserAgent,
+} from "./auth/oauth.ts";
+import { createPublicAgent, createUserAgent } from "./bluesky/xrpc.ts";
 import { runCron } from "./cron.ts";
 import { type D1Like, d1Sql } from "./db/d1.ts";
 import { cursorStore } from "./db/sql.ts";
@@ -98,20 +106,46 @@ function workersSocket(url: string): WebSocket {
   return target as unknown as WebSocket;
 }
 
-async function services(env: Env) {
+/** ステートレスな公開 AppView クライアント。リクエスト間で使い回す。 */
+const publicAgent = createPublicAgent();
+
+/** OAUTH_PRIVATE_KEY の読み込み結果（JWK インポート）を isolate 内でキャッシュする。 */
+let cachedKeysetRaw: string | undefined;
+let cachedKeysetPromise: Promise<JoseKey[] | undefined> | undefined;
+function getCachedKeyset(raw?: string): Promise<JoseKey[] | undefined> {
+  const trimmed = raw?.trim() || undefined;
+  if (!trimmed) return Promise.resolve(undefined);
+  if (cachedKeysetPromise && cachedKeysetRaw === trimmed) return cachedKeysetPromise;
+  cachedKeysetRaw = trimmed;
+  cachedKeysetPromise = parseOAuthKeyset(trimmed).catch((err) => {
+    cachedKeysetPromise = undefined;
+    throw err;
+  });
+  return cachedKeysetPromise;
+}
+
+function services(env: Env) {
   const db = d1Sql(env.DB);
   const users = createUserRepository(db);
   const jobs = createJobRepository(db);
   const gallery = createGalleryIndex(db);
-  const oauth = await createOAuthClient({
-    db,
-    publicUrl: env.PUBLIC_URL || undefined,
-    port: DEV_PORT,
-    privateKey: env.OAUTH_PRIVATE_KEY || undefined,
-  });
-  const publicAgent = new AtpAgent({ service: "https://public.api.bsky.app" });
+  const publicUrl = env.PUBLIC_URL || undefined;
+  const privateKey = env.OAUTH_PRIVATE_KEY || undefined;
 
-  const getUserAgent = (did: string) => restoreUserAgent(oauth, db, did);
+  // OAuthClient は /oauth/*・/client-metadata.json・/jwks.json・ジョブ実行など
+  // 実際に必要なときだけ遅延生成する（/api/* や空の Cron では作らない）。
+  let oauthPromise: Promise<OAuthClient> | undefined;
+  const getOAuth = (): Promise<OAuthClient> => {
+    if (!oauthPromise) {
+      oauthPromise = (async () => {
+        const keyset = publicUrl ? await getCachedKeyset(privateKey) : undefined;
+        return createOAuthClient({ db, publicUrl, port: DEV_PORT, keyset });
+      })();
+    }
+    return oauthPromise;
+  };
+
+  const getUserAgent = async (did: string) => restoreUserAgent(await getOAuth(), db, did);
 
   const runner: RunnerDeps = {
     jobs,
@@ -122,25 +156,38 @@ async function services(env: Env) {
     onSaved: (artwork) => gallery.upsert(artwork),
     timeZone: env.TZ_NAME ?? "Asia/Tokyo",
   };
-  return { db, users, jobs, gallery, oauth, publicAgent, getUserAgent, runner };
+  return {
+    db,
+    users,
+    jobs,
+    gallery,
+    getOAuth,
+    expectedAuthMethod: expectedOAuthAuthMethod(publicUrl, privateKey),
+    publicAgent,
+    getUserAgent,
+    runner,
+  };
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx: Ctx): Promise<Response> {
-    const s = await services(env);
+    const s = services(env);
     const app = createApp({
       users: s.users,
       jobs: s.jobs,
       gallery: s.gallery,
-      oauth: s.oauth,
-      hasOAuthSession: (did) => hasUsableOAuthSession(s.db, did, s.oauth.clientMetadata.token_endpoint_auth_method),
+      oauth: s.getOAuth,
+      hasOAuthSession: (did) => hasUsableOAuthSession(s.db, did, s.expectedAuthMethod),
       async resolveProfile(did) {
         const { data } = await s.publicAgent.getProfile({ actor: did });
         return { handle: data.handle, displayName: data.displayName || undefined, avatar: data.avatar };
       },
       newTid: () => TID.nextStr(),
-      async onLogin(did) {
-        await syncArtworksFromPds(await s.getUserAgent(did), did, s.gallery);
+      // コールバックで得た session をそのまま使い、リダイレクトを待たせずに裏で同期する
+      onLogin(did, session) {
+        ctx.waitUntil(
+          syncArtworksFromPds(createUserAgent(session), did, s.gallery).catch((err) => console.error("[oauth] onLogin:", err)),
+        );
       },
       // 応答を返したあとに 1 件だけ処理する（残りは Cron が処理する）
       onJobQueued: () => ctx.waitUntil(runQueuedJobs(s.runner, { maxJobs: 1 })),
@@ -152,7 +199,7 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env, ctx: Ctx): Promise<void> {
-    const s = await services(env);
+    const s = services(env);
     ctx.waitUntil(
       runCron({
         consumer: { users: s.users, jobs: s.jobs, gallery: s.gallery },

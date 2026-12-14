@@ -56,10 +56,18 @@ function withDpopJwk<T extends { dpopKey: { privateJwk?: unknown } }>(store: Sim
 }
 
 export function createOAuthStores(db: Sql): { stateStore: StateStore; sessionStore: SessionStore } {
-  // 認可の途中で放置された state は 1 時間で消す
-  void db.run("DELETE FROM oauth_states WHERE created_at < ?", new Date(Date.now() - 3_600_000).toISOString());
+  const rawStateStore = sqliteStore<Saved<InternalStateData>>(db, "oauth_states", "created_at");
+  const stateStore = withDpopJwk<InternalStateData>({
+    get: (key) => rawStateStore.get(key),
+    async set(key, value) {
+      // 認可の途中で放置された state は新しい認可を始めるときに掃除する（毎リクエスト走らせない）
+      await db.run("DELETE FROM oauth_states WHERE created_at < ?", new Date(Date.now() - 3_600_000).toISOString());
+      await rawStateStore.set(key, value);
+    },
+    del: (key) => rawStateStore.del(key),
+  });
   return {
-    stateStore: withDpopJwk<InternalStateData>(sqliteStore(db, "oauth_states", "created_at")),
+    stateStore,
     sessionStore: withDpopJwk<Session>(sqliteStore(db, "oauth_sessions", "updated_at")),
   };
 }

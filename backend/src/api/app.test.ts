@@ -155,6 +155,23 @@ describe("認証", () => {
     expect(expiredRes.headers.get("set-cookie")).toMatch(/artsky_sid=;/);
     await expectError(await call("/api/jobs"), 401, "AuthRequired");
   });
+
+  it("遅延ローダーの oauth は /api/* や /xrpc/* では初期化されず、/oauth/* でだけ呼ばれる", async () => {
+    let created = 0;
+    const baseOAuth = deps.oauth;
+    deps.oauth = async () => {
+      created++;
+      return baseOAuth as Exclude<AppDeps["oauth"], () => unknown>;
+    };
+    app = createApp(deps);
+
+    expect((await call("/api/me")).status).toBe(200);
+    expect((await call(routes.listLatest.path, {}, null)).status).toBe(200);
+    expect(created).toBe(0);
+
+    expect((await app.request("/client-metadata.json")).status).toBe(200);
+    expect(created).toBe(1);
+  });
 });
 
 describe("内部 API", () => {

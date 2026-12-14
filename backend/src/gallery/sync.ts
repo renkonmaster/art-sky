@@ -2,11 +2,11 @@
  * 1 人の作品を PDS から読み直して、ギャラリーの索引をそろえる。
  * 作品の正本は PDS にあるので、索引が欠けたり古くなったりしても、これで作り直せる（Plan.md 7.2）。
  */
-import type { Agent } from "@atproto/api";
+import type { RepoClient } from "../bluesky/xrpc.ts";
 import { ARTWORK_COLLECTION } from "../generation/record.ts";
 import type { GalleryIndex } from "./index.ts";
 
-type RepoAgent = { com: { atproto: { repo: Pick<Agent["com"]["atproto"]["repo"], "listRecords"> } } };
+type RepoAgent = { com: { atproto: { repo: Pick<RepoClient, "listRecords"> } } };
 
 const rkeyOf = (uri: string) => uri.slice(uri.lastIndexOf("/") + 1);
 

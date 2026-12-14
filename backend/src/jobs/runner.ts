@@ -3,19 +3,12 @@
  * 作品は 1 人 1 件（レコードキー self）で、生成のたびに上書きする。
  * 外部とのやりとりは deps で受け取り、テストで差し替えられるようにする。
  */
-import type { Agent } from "@atproto/api";
 import { fetchProfileStats, fetchRecentPosts } from "../bluesky/posts.ts";
+import type { PublicAgent, UserAgent } from "../bluesky/xrpc.ts";
 import { computeFeatures } from "../features/stats.ts";
 import { ARTWORK_COLLECTION, ARTWORK_RKEY, buildArtworkRecord, type ArtworkRecord, type RecordRefs, type StrongRef } from "../generation/record.ts";
 import type { GenerationInput, GenerationResult, ProfileStats } from "../generation/types.ts";
 import type { Job, JobErrorCode, JobRepository } from "./repository.ts";
-
-/** 公開 AppView から読むための Agent（ログイン不要）。 */
-type PublicAgent = Pick<Agent, "getProfile" | "getAuthorFeed">;
-/** 本人の PDS を読み書きするための Agent（OAuth セッション）。 */
-type UserAgent = {
-  com: { atproto: { repo: Pick<Agent["com"]["atproto"]["repo"], "getRecord" | "listRecords" | "putRecord" | "deleteRecord"> } };
-};
 
 export interface RunnerDeps {
   jobs: JobRepository;
