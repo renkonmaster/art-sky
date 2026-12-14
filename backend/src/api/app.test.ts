@@ -139,6 +139,22 @@ describe("認証", () => {
     expect(res.status).toBe(204);
     expect(res.headers.get("set-cookie")).toMatch(/artsky_sid=;/);
   });
+
+  it("裏の OAuth セッションが失効していれば未ログイン扱いにして Cookie も消す", async () => {
+    let active = true;
+    deps.hasOAuthSession = async () => active;
+    app = createApp(deps);
+
+    const okRes = await call("/api/me");
+    expect(routes.getMe.response.parse(await okRes.json()).user?.did).toBe(ALICE);
+    expect(okRes.headers.get("set-cookie")).toMatch(/artsky_sid=/); // ログイン中は Cookie の期限を延長する
+
+    active = false;
+    const expiredRes = await call("/api/me");
+    expect(routes.getMe.response.parse(await expiredRes.json()).user).toBeNull();
+    expect(expiredRes.headers.get("set-cookie")).toMatch(/artsky_sid=;/);
+    await expectError(await call("/api/jobs"), 401, "AuthRequired");
+  });
 });
 
 describe("内部 API", () => {

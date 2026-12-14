@@ -26,7 +26,12 @@ const { values } = parseArgs({
 });
 
 const db = openDatabase(values.db!);
-const oauth = createOAuthClient({ db, publicUrl: process.env.PUBLIC_URL, port: Number(values.port) });
+const oauth = await createOAuthClient({
+  db,
+  publicUrl: process.env.PUBLIC_URL,
+  port: Number(values.port),
+  privateKey: process.env.OAUTH_PRIVATE_KEY,
+});
 const dids = values.did ? [values.did] : (await createUserRepository(db).listRegistered()).map((u) => u.did);
 const rkeyOf = (uri: string) => uri.slice(uri.lastIndexOf("/") + 1);
 

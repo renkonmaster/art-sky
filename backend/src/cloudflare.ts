@@ -20,10 +20,10 @@ globalThis.Request = class extends NativeRequest {
   }
 } as typeof Request;
 
-import { Agent, AtpAgent } from "@atproto/api";
+import { AtpAgent } from "@atproto/api";
 import { TID } from "@atproto/common-web";
 import { createApp } from "./api/app.ts";
-import { createOAuthClient } from "./auth/oauth.ts";
+import { createOAuthClient, hasUsableOAuthSession, restoreUserAgent } from "./auth/oauth.ts";
 import { runCron } from "./cron.ts";
 import { type D1Like, d1Sql } from "./db/d1.ts";
 import { cursorStore } from "./db/sql.ts";
@@ -32,7 +32,7 @@ import { syncArtworksFromPds } from "./gallery/sync.ts";
 import { generateWithoutAi } from "./generation/rules.ts";
 import { createJobRepository } from "./jobs/repository.ts";
 import type { RunnerDeps } from "./jobs/runner.ts";
-import { runQueuedJobs, SessionExpiredError } from "./jobs/worker.ts";
+import { runQueuedJobs } from "./jobs/worker.ts";
 import { createUserRepository } from "./users.ts";
 
 export interface Env {
@@ -44,6 +44,11 @@ export interface Env {
   PUBLIC_URL?: string;
   /** Cookie の署名に使う秘密鍵（wrangler secret put COOKIE_SECRET）。 */
   COOKIE_SECRET: string;
+  /**
+   * コンフィデンシャルクライアント用の ES256 秘密鍵（JWK JSON、wrangler secret put OAUTH_PRIVATE_KEY）。
+   * 設定すると private_key_jwt で認証し、約 2 週間のセッション上限がなくなる。
+   */
+  OAUTH_PRIVATE_KEY?: string;
   TZ_NAME?: string;
   JETSTREAM_URL?: string;
 }
@@ -93,21 +98,20 @@ function workersSocket(url: string): WebSocket {
   return target as unknown as WebSocket;
 }
 
-function services(env: Env) {
+async function services(env: Env) {
   const db = d1Sql(env.DB);
   const users = createUserRepository(db);
   const jobs = createJobRepository(db);
   const gallery = createGalleryIndex(db);
-  const oauth = createOAuthClient({ db, publicUrl: env.PUBLIC_URL || undefined, port: DEV_PORT });
+  const oauth = await createOAuthClient({
+    db,
+    publicUrl: env.PUBLIC_URL || undefined,
+    port: DEV_PORT,
+    privateKey: env.OAUTH_PRIVATE_KEY || undefined,
+  });
   const publicAgent = new AtpAgent({ service: "https://public.api.bsky.app" });
 
-  async function getUserAgent(did: string): Promise<Agent> {
-    try {
-      return new Agent(await oauth.restore(did));
-    } catch (err) {
-      throw new SessionExpiredError(`セッションを復元できません: ${(err as Error).message}`);
-    }
-  }
+  const getUserAgent = (did: string) => restoreUserAgent(oauth, db, did);
 
   const runner: RunnerDeps = {
     jobs,
@@ -123,12 +127,13 @@ function services(env: Env) {
 
 export default {
   async fetch(request: Request, env: Env, ctx: Ctx): Promise<Response> {
-    const s = services(env);
+    const s = await services(env);
     const app = createApp({
       users: s.users,
       jobs: s.jobs,
       gallery: s.gallery,
       oauth: s.oauth,
+      hasOAuthSession: (did) => hasUsableOAuthSession(s.db, did, s.oauth.clientMetadata.token_endpoint_auth_method),
       async resolveProfile(did) {
         const { data } = await s.publicAgent.getProfile({ actor: did });
         return { handle: data.handle, displayName: data.displayName || undefined, avatar: data.avatar };
@@ -147,7 +152,7 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env, ctx: Ctx): Promise<void> {
-    const s = services(env);
+    const s = await services(env);
     ctx.waitUntil(
       runCron({
         consumer: { users: s.users, jobs: s.jobs, gallery: s.gallery },

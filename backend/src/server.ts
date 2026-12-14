@@ -7,18 +7,17 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Agent, AtpAgent } from "@atproto/api";
+import { AtpAgent } from "@atproto/api";
 import { TID } from "@atproto/common-web";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { createApp } from "./api/app.ts";
-import { createOAuthClient } from "./auth/oauth.ts";
+import { createOAuthClient, hasUsableOAuthSession, restoreUserAgent } from "./auth/oauth.ts";
 import { cursorStore, openDatabase } from "./db/database.ts";
 import { createGalleryIndex } from "./gallery/index.ts";
 import { syncArtworksFromPds } from "./gallery/sync.ts";
 import { generateWithoutAi } from "./generation/rules.ts";
 import { createJobRepository } from "./jobs/repository.ts";
-import { SessionExpiredError } from "./jobs/worker.ts";
 import { startCron } from "./cron.ts";
 import { createUserRepository } from "./users.ts";
 import { createChromiumValidator } from "./validation/chromium.ts";
@@ -26,6 +25,7 @@ import { createChromiumValidator } from "./validation/chromium.ts";
 const env = process.env;
 const PORT = Number(env.PORT) || 3000;
 const PUBLIC_URL = env.PUBLIC_URL || undefined;
+const OAUTH_PRIVATE_KEY = env.OAUTH_PRIVATE_KEY || undefined;
 const DATA_DIR = path.dirname(env.DB_PATH ?? "data/art-sky.sqlite");
 const DB_PATH = env.DB_PATH ?? "data/art-sky.sqlite";
 const TZ_NAME = env.TZ_NAME ?? "Asia/Tokyo";
@@ -73,23 +73,17 @@ const db = openDatabase(DB_PATH);
 const users = createUserRepository(db);
 const jobs = createJobRepository(db);
 const gallery = createGalleryIndex(db);
-const oauth = createOAuthClient({ db, publicUrl: PUBLIC_URL, port: PORT });
+const oauth = await createOAuthClient({ db, publicUrl: PUBLIC_URL, port: PORT, privateKey: OAUTH_PRIVATE_KEY });
 const publicAgent = new AtpAgent({ service: "https://public.api.bsky.app" });
 
-async function getUserAgent(did: string): Promise<Agent> {
-  try {
-    return new Agent(await oauth.restore(did));
-  } catch (err) {
-    throw new SessionExpiredError(`セッションを復元できません: ${(err as Error).message}`);
-  }
-}
-
+const getUserAgent = (did: string) => restoreUserAgent(oauth, db, did);
 
 const app = createApp({
   users,
   jobs,
   gallery,
   oauth,
+  hasOAuthSession: (did) => hasUsableOAuthSession(db, did, oauth.clientMetadata.token_endpoint_auth_method),
   async resolveProfile(did) {
     const { data } = await publicAgent.getProfile({ actor: did });
     return { handle: data.handle, displayName: data.displayName || undefined, avatar: data.avatar };
@@ -147,6 +141,7 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: PUBLIC_URL ? "0.0
   console.log(serveFrontend ? `画面: ${FRONTEND_URL}（${FRONTEND_DIST} を配信）` : `画面: ${FRONTEND_URL}（frontend の開発サーバー）`);
   if (env.NODE_ENV === "production" && !serveFrontend) console.log("（frontend/dist がありません。pnpm build を実行してください）");
   if (!PUBLIC_URL) console.log("（開発モード：localhost ではなく 127.0.0.1 で開いてください）");
+  if (PUBLIC_URL && !OAUTH_PRIVATE_KEY) console.log("（注意：OAUTH_PRIVATE_KEY が未設定のためパブリッククライアントで動きます。セッション上限は約 2 週間です）");
   if (!VALIDATE) console.log("（VALIDATE=off：生成したコードを確かめずに保存します）");
 });
 

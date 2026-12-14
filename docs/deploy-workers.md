@@ -39,10 +39,14 @@ pnpm exec wrangler d1 create art-sky     # 表示された database_id を wrang
 `wrangler.toml` の `[vars]` に `PUBLIC_URL` を書く。値は `https://art-sky.<アカウントのサブドメイン>.workers.dev` か独自ドメイン。OAuth のクライアント ID（`/client-metadata.json`）に使うので、HTTPS で公開する URL にする。
 
 ```sh
-pnpm exec wrangler secret put COOKIE_SECRET   # 16 文字以上のランダムな文字列を入力する
-(cd .. && pnpm build)                         # 画面をビルドする（frontend/dist）
-pnpm cf:deploy                                # D1 のスキーマを適用してからデプロイする
+pnpm exec wrangler secret put COOKIE_SECRET                                 # 16 文字以上のランダムな文字列を入力する
+node scripts/gen-oauth-key.ts | pnpm exec wrangler secret put OAUTH_PRIVATE_KEY  # コンフィデンシャルクライアント用の秘密鍵（ES256 JWK）を登録する
+(cd .. && pnpm build)                                                       # 画面をビルドする（frontend/dist）
+pnpm cf:deploy                                                              # D1 のスキーマを適用してからデプロイする
 ```
+
+- `OAUTH_PRIVATE_KEY` を設定すると、OAuth クライアントがコンフィデンシャルクライアント（`private_key_jwt`＋`/jwks.json`）になり、パブリッククライアントの約 2 週間のセッション上限がなくなります。
+- パブリッククライアントからコンフィデンシャルクライアントへ初めて切り替えた直後は、参加者は一度だけログインし直す必要があります（登録状態や作品データはそのまま残ります）。また Bluesky（PDS）側が旧 `/client-metadata.json` を数分間キャッシュしている場合があるため、切り替え直後のログインに失敗したときは数分待ってからやり直してください。
 
 ## 今のサーバー（Node.js）のデータについて
 

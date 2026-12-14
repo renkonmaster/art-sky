@@ -51,6 +51,8 @@ export interface AppDeps {
   jobs: JobRepository;
   gallery: GalleryIndex;
   oauth: Pick<OAuthClient, "authorize" | "callback" | "revoke" | "clientMetadata" | "jwks">;
+  /** 裏側の OAuth セッションがまだ使えるかを調べる。省略時は Cookie のみで確認する。 */
+  hasOAuthSession?(did: string): Promise<boolean>;
   /** ログイン直後に、公開プロフィールからハンドル名などを調べる。 */
   resolveProfile(did: string): Promise<ProfileInfo>;
   /** 作品のレコードキーにする TID を発行する。 */
@@ -139,9 +141,25 @@ export function createApp(deps: AppDeps) {
   const app = new Hono<Env>();
   const frontend = deps.frontendUrl.replace(/\/$/, "");
 
+  const setSessionCookie = (c: Context, did: string) =>
+    setSignedCookie(c, COOKIE, did, deps.cookieSecret, {
+      httpOnly: true,
+      sameSite: "Lax",
+      path: "/",
+      maxAge: MAX_AGE,
+      secure: deps.secureCookie,
+    });
+
   const sessionUser = async (c: Context): Promise<User | undefined> => {
     const did = await getSignedCookie(c, deps.cookieSecret, COOKIE);
-    return did ? deps.users.get(did) : undefined;
+    if (!did) return undefined;
+    const user = await deps.users.get(did);
+    if (!user) return undefined;
+    if (deps.hasOAuthSession && !(await deps.hasOAuthSession(did))) {
+      deleteCookie(c, COOKIE, { path: "/" });
+      return undefined;
+    }
+    return user;
   };
 
   // ------------------------------------------------------------ OAuth（画面遷移）
@@ -168,13 +186,7 @@ export function createApp(deps: AppDeps) {
     try {
       const { session, state } = await deps.oauth.callback(params);
       await deps.users.touch(session.did, await deps.resolveProfile(session.did));
-      await setSignedCookie(c, COOKIE, session.did, deps.cookieSecret, {
-        httpOnly: true,
-        sameSite: "Lax",
-        path: "/",
-        maxAge: MAX_AGE,
-        secure: deps.secureCookie,
-      });
+      await setSessionCookie(c, session.did);
       await deps.onLogin?.(session.did).catch((err) => console.error("[oauth] onLogin:", err));
       // サイト内のパスだけを戻り先として受け付ける（外部サイトへ飛ばされないようにする）。
       const returnTo = state && /^\/(?!\/)/.test(state) ? state : "/";
@@ -196,8 +208,10 @@ export function createApp(deps: AppDeps) {
   // ------------------------------------------------------------ 内部 API
 
   // ログインしていなくても 401 にはしない（フロントエンドが起動時に呼ぶため）。
+  // ログイン中なら Cookie の有効期限（30 日）をその都度延長する。
   app.get("/api/me", async (c) => {
     const user = await sessionUser(c);
+    if (user) await setSessionCookie(c, user.did);
     return c.json({ user: user ? meJson(user) : null });
   });
 
