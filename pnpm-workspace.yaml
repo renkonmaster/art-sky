@@ -4,5 +4,8 @@ packages:
   - packages/*
 
 # core-js の postinstall は寄付の案内を出すだけなので実行しない
+# esbuild と workerd は wrangler のビルド・デプロイで使うため許可する
 allowBuilds:
   core-js: false
+  esbuild: true
+  workerd: true
